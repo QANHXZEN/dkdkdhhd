@@ -1,7 +1,11 @@
 import os
 import re
+import html
 import zipfile
 import logging
+import threading
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import aiosqlite
 from pathlib import Path
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
@@ -12,7 +16,7 @@ from telegram.ext import (
 import UnityPy
 
 # ================== CẤU HÌNH ==================
-BOT_TOKEN = "8466851320:AAHMSKVb3n_IX2nn57BSaoC-ypkEzsKxqsI"  # Nên đổi token mới
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8466851320:AAHMSKVb3n_IX2nn57BSaoC-ypkEzsKxqsI")  # Nên đổi token mới
 ADMIN_IDS = {8588555065, 8343227510}
 CHANNEL_ID = "@QanhModChannel"          # hoặc -100xxxxxxxxxx
 CHAT_ID = "@QanhModChat"                # hoặc -100xxxxxxxxxx
@@ -21,11 +25,143 @@ ORIGINAL_BUNDLE = "shaders.aAAwqINVg4UjewnSTrS0QWMxEE8~3D"
 ZIP_ARCHIVE_NAME = "@qanhno1make"
 ZIP_INNER_PATH = Path("com.garena.ffvn/files/contentcache/Optional/android/gameassetbundles") / ORIGINAL_BUNDLE
 DB_PATH = "bot_data.db"
+WEB_HOST = "0.0.0.0"
+WEB_PORT = int(os.getenv("PORT", "8000"))
+MAX_LOG_LINES = 500
 
 TARGET_PATH_IDS = [-3333330928057165289, 3504935391519681939]
 
-logging.basicConfig(level=logging.INFO)
+# ================== LOG & WEB SERVER ==================
+log_buffer = deque(maxlen=MAX_LOG_LINES)
+log_lock = threading.Lock()
+
+
+class MemoryLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord):
+        msg = self.format(record)
+        with log_lock:
+            log_buffer.append(msg)
+
+
+formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+
+stream_handler = logging.StreamHandler()
+stream_handler.setFormatter(formatter)
+root_logger.addHandler(stream_handler)
+
+mem_handler = MemoryLogHandler()
+mem_handler.setFormatter(formatter)
+root_logger.addHandler(mem_handler)
+
 logger = logging.getLogger(__name__)
+
+
+def get_logs_text() -> str:
+    with log_lock:
+        if not log_buffer:
+            return "Chưa có log nào."
+        return "\n".join(log_buffer)
+
+
+class LogWebHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK")
+            return
+
+        if self.path == "/raw-logs":
+            raw = get_logs_text().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        escaped_logs = html.escape(get_logs_text())
+        page = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="5" />
+  <title>Bot Log Viewer</title>
+  <style>
+    body {{
+      margin: 0;
+      padding: 16px;
+      background: #0f1117;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+    .bar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 12px;
+    }}
+    a, button {{
+      background: #21262d;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      padding: 6px 12px;
+      border-radius: 6px;
+      text-decoration: none;
+      font-size: 13px;
+      cursor: pointer;
+    }}
+    pre {{
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 14px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }}
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <strong>Bot Live Logs (tự làm mới mỗi 5s)</strong>
+    <a href="/logs">Làm mới</a>
+    <a href="/raw-logs" target="_blank">Xem dạng text</a>
+    <a href="/health" target="_blank">Health</a>
+  </div>
+  <pre id="logbox">{escaped_logs}</pre>
+  <script>
+    const box = document.getElementById("logbox");
+    box.scrollTop = box.scrollHeight;
+    window.scrollTo(0, document.body.scrollHeight);
+  </script>
+</body>
+</html>"""
+        encoded = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format, *args):
+        # Tránh làm loãng log bot mỗi lần trình duyệt hoặc health check gọi vào
+        return
+
+
+def start_web_server():
+    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), LogWebHandler)
+    logger.info(f"Web log server đang chạy tại {WEB_HOST}:{WEB_PORT} (/logs, /health)")
+    server.serve_forever()
+
 
 WAITING_COLOR = 1
 
@@ -49,6 +185,7 @@ async def init_db():
         """)
         await db.commit()
 
+
 async def get_user(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
@@ -64,6 +201,7 @@ async def get_user(user_id: int):
                 }
     return None
 
+
 async def ensure_user(user_id: int, referred_by: int = None):
     user = await get_user(user_id)
     if not user:
@@ -76,6 +214,7 @@ async def ensure_user(user_id: int, referred_by: int = None):
         return await get_user(user_id)
     return user
 
+
 async def add_points(user_id: int, amount: int):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -83,6 +222,7 @@ async def add_points(user_id: int, amount: int):
             (amount, user_id)
         )
         await db.commit()
+
 
 async def use_points(user_id: int, amount: int) -> bool:
     if is_admin(user_id):
@@ -98,6 +238,7 @@ async def use_points(user_id: int, amount: int) -> bool:
         return True
     return False
 
+
 # ================== KIỂM TRA THAM GIA ==================
 async def check_membership(context: ContextTypes.DEFAULT_TYPE, user_id: int):
     try:
@@ -110,13 +251,13 @@ async def check_membership(context: ContextTypes.DEFAULT_TYPE, user_id: int):
         logger.warning(f"Check membership error: {e}")
         return False, False
 
+
 async def update_membership_points(context, user_id: int):
     user = await ensure_user(user_id)
     joined_ch, joined_chat = await check_membership(context, user_id)
 
     delta = 0
 
-    # Kênh
     if joined_ch and not user["joined_channel"]:
         delta += 1
         async with aiosqlite.connect(DB_PATH) as db:
@@ -128,7 +269,6 @@ async def update_membership_points(context, user_id: int):
             await db.execute("UPDATE users SET joined_channel = 0 WHERE user_id = ?", (user_id,))
             await db.commit()
 
-    # Nhóm chat
     if joined_chat and not user["joined_chat"]:
         delta += 1
         async with aiosqlite.connect(DB_PATH) as db:
@@ -143,6 +283,7 @@ async def update_membership_points(context, user_id: int):
     if delta != 0:
         await add_points(user_id, delta)
     return delta
+
 
 # ================== SỬA SHADER & NÉN ZIP ==================
 def modify_shaders(outline_color: tuple, xray_color: tuple, width: float, output_path: str):
@@ -167,9 +308,11 @@ def modify_shaders(outline_color: tuple, xray_color: tuple, width: float, output
     with open(output_path, "wb") as f:
         f.write(env.file.save())
 
+
 def create_shader_zip(bundle_path: str, zip_path: str):
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(bundle_path, arcname=ZIP_INNER_PATH.as_posix())
+
 
 def parse_color_input(text: str):
     text = text.lower().replace(",", " ")
@@ -197,6 +340,7 @@ def parse_color_input(text: str):
         return o, i, w
     except Exception:
         return None
+
 
 # ================== HANDLERS ==================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -228,6 +372,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(text, reply_markup=reply_markup)
 
+
 async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     await ensure_user(user_id)
@@ -245,6 +390,7 @@ async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(text, parse_mode="Markdown")
 
+
 async def invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     bot_username = (await context.bot.get_me()).username
@@ -254,6 +400,7 @@ async def invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Khi người khác dùng link này và tham gia đầy đủ kênh + nhóm, họ sẽ nhận điểm.",
         parse_mode="Markdown"
     )
+
 
 async def create_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -282,6 +429,7 @@ async def create_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
     return WAITING_COLOR
+
 
 async def receive_color(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -338,9 +486,11 @@ async def receive_color(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     return ConversationHandler.END
 
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Đã hủy.")
     return ConversationHandler.END
+
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
@@ -353,15 +503,21 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("Dùng các nút bên dưới nhé.")
 
+
 # ================== MAIN ==================
 async def post_init(app: Application):
     await init_db()
 
+
 def main():
     if not Path(ORIGINAL_BUNDLE).exists():
-        print(f"❌ Thiếu file gốc: {ORIGINAL_BUNDLE}")
-        print("Hãy đặt file AssetBundle cùng thư mục với bot.py")
+        msg = f"❌ Thiếu file gốc: {ORIGINAL_BUNDLE} (đặt cùng thư mục với file chạy)"
+        print(msg)
+        logger.error(msg)
         return
+
+    web_thread = threading.Thread(target=start_web_server, daemon=True)
+    web_thread.start()
 
     app = (
         Application.builder()
@@ -382,8 +538,9 @@ def main():
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
 
-    print("Bot đang chạy...")
+    logger.info("Bot đang chạy...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
     import asyncio
