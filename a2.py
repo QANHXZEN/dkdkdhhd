@@ -1,551 +1,405 @@
+import base64
+import hashlib
+import json
 import os
-import re
-import html
-import zipfile
-import logging
-import threading
-from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import aiosqlite
-from pathlib import Path
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler, ContextTypes,
-    filters, ConversationHandler
-)
-import UnityPy
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone, timedelta
 
-# ================== CẤU HÌNH ==================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8466851320:AAHMSKVb3n_IX2nn57BSaoC-ypkEzsKxqsI")  # Nên đổi token mới
-ADMIN_IDS = {8588555065, 8343227510}
-CHANNEL_ID = "@QanhModChannel"          # hoặc -100xxxxxxxxxx
-CHAT_ID = "@QanhModChat"                # hoặc -100xxxxxxxxxx
-POINTS_PER_USE = 10
-ORIGINAL_BUNDLE = "shaders.aAAwqINVg4UjewnSTrS0QWMxEE8~3D"
-ZIP_ARCHIVE_NAME = "@qanhno1make"
-ZIP_INNER_PATH = Path("com.garena.ffvn/files/contentcache/Optional/android/gameassetbundles") / ORIGINAL_BUNDLE
-DB_PATH = "bot_data.db"
-WEB_HOST = "0.0.0.0"
-WEB_PORT = int(os.getenv("PORT", "8000"))
-MAX_LOG_LINES = 500
+import websocket  # pip install websocket-client
 
-TARGET_PATH_IDS = [-3333330928057165289, 3504935391519681939]
+LOGIN_URL = "https://apifo88daigia.tele68.com/api"
+LOBBY_URL = "https://wlb.tele68.com/v1/lobby/auth/login"
+ACCOUNT_URL = "https://athirdparty.tele68.com/v1/via/account"
+SESSIONS_URL = "https://wtx.tele68.com/v1/tx/sessions"
+WS_URL = "wss://wtx.tele68.com/tx/?EIO=4&transport=websocket"
+ORIGIN = "https://lc79c.vin"
 
-# ================== LOG & WEB SERVER ==================
-log_buffer = deque(maxlen=MAX_LOG_LINES)
-log_lock = threading.Lock()
+POLL_SEC = 2
+BET_DELAY_SEC = 15
+SETTLE_WAIT_SEC = 3
+MIN_BET = 1000
+MAX_BET = 10000
+STAKE_PCT = 0.02
+LOSS_STREAK_REST = 3
+REST_SESSIONS = 3
+MAX_BETS_PER_RUN = 150
+
+STATE_FILE = "lc79_state.json"
+TZ_VN = timezone(timedelta(hours=7))
 
 
-class MemoryLogHandler(logging.Handler):
-    def emit(self, record: logging.LogRecord):
-        msg = self.format(record)
-        with log_lock:
-            log_buffer.append(msg)
+def now_hms() -> str:
+    return datetime.now(TZ_VN).strftime("%H:%M:%S")
 
 
-formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-
-root_logger = logging.getLogger()
-root_logger.setLevel(logging.INFO)
-
-stream_handler = logging.StreamHandler()
-stream_handler.setFormatter(formatter)
-root_logger.addHandler(stream_handler)
-
-mem_handler = MemoryLogHandler()
-mem_handler.setFormatter(formatter)
-root_logger.addHandler(mem_handler)
-
-logger = logging.getLogger(__name__)
-
-
-def get_logs_text() -> str:
-    with log_lock:
-        if not log_buffer:
-            return "Chưa có log nào."
-        return "\n".join(log_buffer)
+def http_json(url: str, method: str = "GET", payload: dict | None = None, headers: dict | None = None) -> dict:
+    hdrs = {
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    if headers:
+        hdrs.update(headers)
+    data = None
+    if payload is not None:
+        hdrs["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("API trả dữ liệu không hợp lệ.")
+    return parsed
 
 
-class LogWebHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"OK")
-            return
-
-        if self.path == "/raw-logs":
-            raw = get_logs_text().encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
-
-        escaped_logs = html.escape(get_logs_text())
-        page = f"""<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="refresh" content="5" />
-  <title>Bot Log Viewer</title>
-  <style>
-    body {{
-      margin: 0;
-      padding: 16px;
-      background: #0f1117;
-      color: #e6edf3;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }}
-    .bar {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      align-items: center;
-      margin-bottom: 12px;
-    }}
-    a, button {{
-      background: #21262d;
-      color: #e6edf3;
-      border: 1px solid #30363d;
-      padding: 6px 12px;
-      border-radius: 6px;
-      text-decoration: none;
-      font-size: 13px;
-      cursor: pointer;
-    }}
-    pre {{
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 8px;
-      padding: 14px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-size: 12.5px;
-      line-height: 1.45;
-    }}
-  </style>
-</head>
-<body>
-  <div class="bar">
-    <strong>Bot Live Logs (tự làm mới mỗi 5s)</strong>
-    <a href="/logs">Làm mới</a>
-    <a href="/raw-logs" target="_blank">Xem dạng text</a>
-    <a href="/health" target="_blank">Health</a>
-  </div>
-  <pre id="logbox">{escaped_logs}</pre>
-  <script>
-    const box = document.getElementById("logbox");
-    box.scrollTop = box.scrollHeight;
-    window.scrollTo(0, document.body.scrollHeight);
-  </script>
-</body>
-</html>"""
-        encoded = page.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
-
-    def log_message(self, format, *args):
-        # Tránh làm loãng log bot mỗi lần trình duyệt hoặc health check gọi vào
-        return
-
-
-def start_web_server():
-    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), LogWebHandler)
-    logger.info(f"Web log server đang chạy tại {WEB_HOST}:{WEB_PORT} (/logs, /health)")
-    server.serve_forever()
-
-
-WAITING_COLOR = 1
-
-
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
-
-
-# ================== DATABASE ==================
-async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                points INTEGER DEFAULT 0,
-                referred_by INTEGER,
-                joined_channel INTEGER DEFAULT 0,
-                joined_chat INTEGER DEFAULT 0,
-                total_created INTEGER DEFAULT 0
-            )
-        """)
-        await db.commit()
-
-
-async def get_user(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
-            row = await cur.fetchone()
-            if row:
-                return {
-                    "user_id": row[0],
-                    "points": row[1],
-                    "referred_by": row[2],
-                    "joined_channel": row[3],
-                    "joined_chat": row[4],
-                    "total_created": row[5]
-                }
-    return None
-
-
-async def ensure_user(user_id: int, referred_by: int = None):
-    user = await get_user(user_id)
-    if not user:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "INSERT INTO users (user_id, referred_by) VALUES (?, ?)",
-                (user_id, referred_by)
-            )
-            await db.commit()
-        return await get_user(user_id)
-    return user
-
-
-async def add_points(user_id: int, amount: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET points = points + ? WHERE user_id = ?",
-            (amount, user_id)
-        )
-        await db.commit()
-
-
-async def use_points(user_id: int, amount: int) -> bool:
-    if is_admin(user_id):
-        return True
-    user = await get_user(user_id)
-    if user and user["points"] >= amount:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET points = points - ?, total_created = total_created + 1 WHERE user_id = ?",
-                (amount, user_id)
-            )
-            await db.commit()
-        return True
-    return False
-
-
-# ================== KIỂM TRA THAM GIA ==================
-async def check_membership(context: ContextTypes.DEFAULT_TYPE, user_id: int):
+def decode_jwt_nickname(token: str, fallback: str) -> str:
+    part = token.replace("Bearer ", "").strip().split(".")
+    b64 = part[1] if len(part) > 1 else part[0]
+    b64 += "=" * ((4 - len(b64) % 4) % 4)
     try:
-        ch = await context.bot.get_chat_member(CHANNEL_ID, user_id)
-        chat = await context.bot.get_chat_member(CHAT_ID, user_id)
-        joined_ch = ch.status in ("member", "administrator", "creator")
-        joined_chat = chat.status in ("member", "administrator", "creator")
-        return joined_ch, joined_chat
-    except Exception as e:
-        logger.warning(f"Check membership error: {e}")
-        return False, False
+        obj = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+        return str(obj.get("nickname") or fallback)
+    except Exception:
+        return fallback
 
 
-async def update_membership_points(context, user_id: int):
-    user = await ensure_user(user_id)
-    joined_ch, joined_chat = await check_membership(context, user_id)
-
-    delta = 0
-
-    if joined_ch and not user["joined_channel"]:
-        delta += 1
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET joined_channel = 1 WHERE user_id = ?", (user_id,))
-            await db.commit()
-    elif not joined_ch and user["joined_channel"]:
-        delta -= 1
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET joined_channel = 0 WHERE user_id = ?", (user_id,))
-            await db.commit()
-
-    if joined_chat and not user["joined_chat"]:
-        delta += 1
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET joined_chat = 1 WHERE user_id = ?", (user_id,))
-            await db.commit()
-    elif not joined_chat and user["joined_chat"]:
-        delta -= 1
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET joined_chat = 0 WHERE user_id = ?", (user_id,))
-            await db.commit()
-
-    if delta != 0:
-        await add_points(user_id, delta)
-    return delta
-
-
-# ================== SỬA SHADER & NÉN ZIP ==================
-def modify_shaders(outline_color: tuple, xray_color: tuple, width: float, output_path: str):
-    env = UnityPy.load(ORIGINAL_BUNDLE)
-    for obj in env.objects:
-        if obj.path_id in TARGET_PATH_IDS:
-            data = obj.read()
-            for p in data.m_ParsedForm.m_PropInfo.m_Props:
-                if p.m_Name == "_OutLineColor":
-                    p.m_DefValue_0_ = outline_color[0]
-                    p.m_DefValue_1_ = outline_color[1]
-                    p.m_DefValue_2_ = outline_color[2]
-                    p.m_DefValue_3_ = outline_color[3]
-                elif p.m_Name == "_XRayColor":
-                    p.m_DefValue_0_ = xray_color[0]
-                    p.m_DefValue_1_ = xray_color[1]
-                    p.m_DefValue_2_ = xray_color[2]
-                    p.m_DefValue_3_ = xray_color[3]
-                elif p.m_Name == "_OutLineWidth":
-                    p.m_DefValue_0_ = width
-            data.save()
-    with open(output_path, "wb") as f:
-        f.write(env.file.save())
-
-
-def create_shader_zip(bundle_path: str, zip_path: str):
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(bundle_path, arcname=ZIP_INNER_PATH.as_posix())
-
-
-def parse_color_input(text: str):
-    text = text.lower().replace(",", " ")
-    text = re.sub(r"\s+", " ", text)
-
-    outline_match = re.search(
-        r"(?:viền|outline|màu viền)\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)", text
+def api_login(username: str, password: str) -> dict:
+    pw_md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
+    q = urllib.parse.urlencode({"c": "3", "un": username, "pw": pw_md5, "cp": "R", "cl": "R", "pf": "web", "at": ""})
+    r = http_json(f"{LOGIN_URL}?{q}")
+    if not r.get("success") or not r.get("sessionKey") or not r.get("accessToken"):
+        raise RuntimeError("Đăng nhập LC79 thất bại.")
+    nick = decode_jwt_nickname(str(r["sessionKey"]), username)
+    access = str(r["accessToken"])
+    lobby = http_json(
+        f"{LOBBY_URL}?cp=R&cl=R&pf=web&at=",
+        method="POST",
+        payload={"nickName": nick, "accessToken": access},
     )
-    width_match = re.search(
-        r"(?:độ dày|width|dày)\s*(?:viền)?\s*([0-9.]+)", text
-    )
-    inner_match = re.search(
-        r"(?:trong|xray|màu trong|inner)\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)", text
-    )
+    if not lobby.get("token"):
+        raise RuntimeError("Không lấy được token lobby.")
+    return {"username": username, "nickname": nick, "access": access, "jwt": str(lobby["token"])}
 
-    if not (outline_match and width_match and inner_match):
-        return None
 
+def get_balance(client: dict) -> int | None:
     try:
-        o = tuple(float(x) for x in outline_match.groups()) + (1.0,)
-        w = float(width_match.group(1))
-        i = tuple(float(x) for x in inner_match.groups()) + (1.0,)
-        if not (1 <= w <= 20):
-            return None
-        return o, i, w
+        q = urllib.parse.urlencode({"cp": "R", "cl": "R", "pf": "web", "at": client["access"]})
+        r = http_json(f"{ACCOUNT_URL}?{q}", headers={"Authorization": f"Bearer {client['jwt']}"})
+        return int(r["balance"]) if "balance" in r and r["balance"] is not None else None
     except Exception:
         return None
 
 
-# ================== HANDLERS ==================
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    args = context.args
-    referred_by = None
-    if args and args[0].isdigit() and int(args[0]) != user_id:
-        referred_by = int(args[0])
-
-    await ensure_user(user_id, referred_by)
-    delta = await update_membership_points(context, user_id)
-
-    keyboard = [
-        [KeyboardButton("Mời Bạn Bè"), KeyboardButton("Tạo File Định Vị")],
-        [KeyboardButton("Tài Khoản")]
-    ]
-    reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-
-    text = (
-        "Chào bạn! Bot hỗ trợ tạo file shader định vị (outline + xray).\n\n"
-        "• Tham gia đầy đủ kênh + nhóm → +1 điểm\n"
-        "• 10 điểm = 1 lần tạo file\n"
-        "• Admin không giới hạn\n\n"
-    )
-    if delta > 0:
-        text += f"✅ Bạn vừa nhận +{delta} điểm vì tham gia!\n"
-    elif delta < 0:
-        text += f"⚠️ Bạn bị trừ {abs(delta)} điểm vì rời nhóm/kênh.\n"
-
-    await update.message.reply_text(text, reply_markup=reply_markup)
-
-
-async def account(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    await ensure_user(user_id)
-    await update_membership_points(context, user_id)
-    user = await get_user(user_id)
-
-    text = (
-        f"👤 *Tài khoản của bạn*\n"
-        f"ID: `{user_id}`\n"
-        f"Điểm hiện tại: *{user['points']}*\n"
-        f"Đã tạo: {user['total_created']} lần\n"
-        f"Tham gia kênh: {'✅' if user['joined_channel'] else '❌'}\n"
-        f"Tham gia chat: {'✅' if user['joined_chat'] else '❌'}\n\n"
-        f"10 điểm = 1 lần tạo file"
-    )
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    bot_username = (await context.bot.get_me()).username
-    link = f"https://t.me/{bot_username}?start={user_id}"
-    await update.message.reply_text(
-        f"Link mời của bạn:\n`{link}`\n\n"
-        "Khi người khác dùng link này và tham gia đầy đủ kênh + nhóm, họ sẽ nhận điểm.",
-        parse_mode="Markdown"
-    )
-
-
-async def create_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    await ensure_user(user_id)
-    await update_membership_points(context, user_id)
-    user = await get_user(user_id)
-
-    if not is_admin(user_id) and user["points"] < POINTS_PER_USE:
-        await update.message.reply_text(
-            f"Bạn chỉ còn *{user['points']}* điểm.\n"
-            f"Cần *{POINTS_PER_USE}* điểm để tạo file.\n"
-            "Hãy mời bạn bè hoặc tham gia kênh/nhóm để nhận điểm.",
-            parse_mode="Markdown"
-        )
-        return ConversationHandler.END
-
-    await update.message.reply_text(
-        "Gửi thông tin màu theo định dạng:\n\n"
-        "`Màu Viền R G B | Độ Dày Viền <1-20> | Màu Trong R G B`\n\n"
-        "Ví dụ:\n"
-        "`Viền 1 0.84 0 | Độ Dày Viền 12 | Màu Trong 0.11 0.086 0.031`\n\n"
-        "Hoặc:\n"
-        "`Viền 1 1 0 | Độ Dày Viền 12 | Màu Trong 1 0 1`\n\n"
-        "Màu dùng hệ 0→1 (không phải 0-255).\n"
-        "Gõ /cancel để hủy.",
-        parse_mode="Markdown"
-    )
-    return WAITING_COLOR
-
-
-async def receive_color(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    text = update.message.text
-
-    parsed = parse_color_input(text)
-    if not parsed:
-        await update.message.reply_text(
-            "Định dạng không đúng. Thử lại:\n"
-            "`Viền 1 0.84 0 | Độ Dày Viền 12 | Màu Trong 0.11 0.086 0.031`\n\n"
-            "Hoặc gõ /cancel để hủy.",
-            parse_mode="Markdown"
-        )
-        return WAITING_COLOR
-
-    outline, xray, width = parsed
-
-    if not await use_points(user_id, POINTS_PER_USE):
-        await update.message.reply_text("Không đủ điểm.")
-        return ConversationHandler.END
-
-    await update.message.reply_text("⏳ Đang tạo file và đóng gói zip, chờ chút...")
-
-    out_bundle = f"shaders_{user_id}_{int(width)}.bundle"
-    out_zip = f"{ZIP_ARCHIVE_NAME}_{user_id}_{int(width)}.zip"
-
+def get_sessions() -> list[dict]:
     try:
-        modify_shaders(outline, xray, width, out_bundle)
-        create_shader_zip(out_bundle, out_zip)
-
-        with open(out_zip, "rb") as f:
-            await update.message.reply_document(
-                document=f,
-                filename=f"{ZIP_ARCHIVE_NAME}.zip",
-                caption=(
-                    f"✅ *Xong!*\n"
-                    f"Viền: `{outline[0]:.3f} {outline[1]:.3f} {outline[2]:.3f}`\n"
-                    f"Độ dày: `{width}`\n"
-                    f"Màu trong: `{xray[0]:.3f} {xray[1]:.3f} {xray[2]:.3f}`\n"
-                    f"Đường dẫn trong zip: `{ZIP_INNER_PATH.as_posix()}`\n"
-                    f"{'(Admin - không trừ điểm)' if is_admin(user_id) else f'-{POINTS_PER_USE} điểm'}"
-                ),
-                parse_mode="Markdown"
-            )
-    except Exception as e:
-        logger.exception(e)
-        await update.message.reply_text(f"❌ Lỗi khi tạo file:\n`{e}`", parse_mode="Markdown")
-        if not is_admin(user_id):
-            await add_points(user_id, POINTS_PER_USE)
-    finally:
-        for temp_path in (out_bundle, out_zip):
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-
-    return ConversationHandler.END
+        r = http_json(SESSIONS_URL)
+        items = r.get("list") or []
+        return items[:150] if isinstance(items, list) else []
+    except Exception:
+        return []
 
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Đã hủy.")
-    return ConversationHandler.END
+def results_of(sessions: list[dict]) -> list[str]:
+    ordered = sorted(sessions, key=lambda s: int(s.get("id") or 0))
+    return [s["resultTruyenThong"] for s in ordered if s.get("resultTruyenThong") in ("TAI", "XIU")]
 
 
-async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
-    if text == "Tài Khoản":
-        await account(update, context)
-    elif text == "Mời Bạn Bè":
-        await invite(update, context)
-    elif text == "Tạo File Định Vị":
-        return await create_start(update, context)
+def predict_side(results: list[str]) -> tuple[str | None, str]:
+    r = results[-30:]
+    n = len(r)
+    if n < 5:
+        return None, "Chưa đủ 5 phiên"
+    h = [1 if v == "TAI" else 0 for v in r]
+    p_bias = sum(h) / n
+
+    trans = {0: {0: 0, 1: 0}, 1: {0: 0, 1: 0}}
+    for i in range(n - 1):
+        trans[h[i]][h[i + 1]] += 1
+    row = trans[h[-1]]
+    tot = row[0] + row[1]
+    p_m1 = (row[1] / tot) if tot else 0.5
+
+    pairs: dict[str, list[int]] = {}
+    for i in range(n - 2):
+        k = f"{h[i]}{h[i + 1]}"
+        pairs.setdefault(k, [0, 0])[h[i + 2]] += 1
+    key = f"{h[-2]}{h[-1]}"
+    p_m2 = 0.5
+    if key in pairs:
+        z = pairs[key][0] + pairs[key][1]
+        if z:
+            p_m2 = pairs[key][1] / z
+
+    recent = h[-5:]
+    m = len(recent)
+    pattern = "NONE"
+    pattern_pred = None
+
+    run = 1
+    for i in range(m - 2, -1, -1):
+        if recent[i] == recent[-1]:
+            run += 1
+        else:
+            break
+    if run >= 3:
+        pattern, pattern_pred = "BET_TAIL", recent[-1]
+    elif len(set(recent)) == 1:
+        pattern, pattern_pred = "BET", recent[-1]
+    elif m >= 2 and all(recent[i] != recent[i + 1] for i in range(m - 1)):
+        pattern, pattern_pred = "1-1", 1 - recent[-1]
+
+    if pattern_pred is None and m >= 3:
+        tail3 = recent[-3:]
+        if tail3 == [1, 0, 0]:
+            pattern, pattern_pred = "1-2", 1
+        elif tail3 == [0, 1, 1]:
+            pattern, pattern_pred = "1-2", 0
+
+    if pattern_pred is None and m >= 4:
+        tail4 = recent[-4:]
+        if tail4 in ([1, 1, 0, 0], [0, 0, 1, 1]):
+            pattern, pattern_pred = "2-2", 1 - tail4[-1]
+        elif tail4 in ([1, 1, 1, 0], [0, 0, 0, 1]):
+            pattern, pattern_pred = "3-1", 1 - tail4[-1]
+
+    p_pattern = 0.5 if pattern_pred is None else float(pattern_pred)
+    score = 0.45 * p_pattern + 0.25 * p_m1 + 0.15 * p_m2 + 0.15 * p_bias
+    if abs(score - 0.5) < 0.03:
+        side = None
     else:
-        await update.message.reply_text("Dùng các nút bên dưới nhé.")
+        side = "TAI" if score > 0.5 else "XIU"
+    return side, f"{pattern} · 30 phiên · Tài {score * 100:.1f}%"
 
 
-# ================== MAIN ==================
-async def post_init(app: Application):
-    await init_db()
+def place_bet_ws(client: dict, side: str, amount: int) -> tuple[bool, str]:
+    ws = None
+    try:
+        ws = websocket.create_connection(
+            WS_URL,
+            timeout=8,
+            origin=ORIGIN,
+            header=["User-Agent: Mozilla/5.0"],
+        )
+        ws.settimeout(1.5)
+        ws.recv()
+        ws.send("40/tx," + json.dumps({"token": client["jwt"]}, separators=(",", ":")))
+        authed = False
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            try:
+                msg = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            if not msg:
+                continue
+            if msg.startswith("40/tx"):
+                authed = True
+                break
+            if msg.startswith("44") or msg.startswith("41"):
+                return False, "Server từ chối xác thực."
+        if not authed:
+            return False, "Không nhận được xác nhận WebSocket."
+        ws.send("42/tx," + json.dumps(["bet", {"type": side, "amount": amount}], separators=(",", ":")))
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            try:
+                msg = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                break
+            if msg and (msg.startswith("44") or msg.startswith("41")):
+                return False, "Server từ chối lệnh cược."
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
 
 
-def main():
-    if not Path(ORIGINAL_BUNDLE).exists():
-        msg = f"❌ Thiếu file gốc: {ORIGINAL_BUNDLE} (đặt cùng thư mục với file chạy)"
-        print(msg)
-        logger.error(msg)
-        return
+def save_state(state: dict) -> None:
+    tmp = f"{STATE_FILE}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
 
-    web_thread = threading.Thread(target=start_web_server, daemon=True)
-    web_thread.start()
 
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .build()
-    )
+def add_log(bot: dict, kind: str, message: str, session: int | None = None) -> None:
+    entry = {"time": now_hms(), "type": kind, "message": message}
+    if session is not None:
+        entry["session"] = session
+    bot["logs"] = (bot.get("logs") or [])[-79:] + [entry]
+    print(f"[{entry['time']}] {kind.upper()}: {message}", flush=True)
 
-    conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^Tạo File Định Vị$"), create_start)],
-        states={
-            WAITING_COLOR: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_color)]
+
+def run_loop(username: str, password: str, target_balance: int, stop_loss: int) -> None:
+    client = api_login(username, password)
+    bal = get_balance(client)
+    if bal is None:
+        raise RuntimeError("Không đọc được số dư ban đầu.")
+
+    state = {
+        "client": {"nickname": client["nickname"], "username": client["username"]},
+        "bot": {
+            "running": True,
+            "status": "Đang chạy nền Python",
+            "initial": bal,
+            "balance": bal,
+            "target_balance": target_balance,
+            "stop_loss": stop_loss,
+            "last_id": 0,
+            "pending": None,
+            "new_seen": None,
+            "rest": 0,
+            "loss_streak": 0,
+            "bets": 0,
+            "wins": 0,
+            "losses": 0,
+            "logs": [],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
-    )
+    }
+    bot = state["bot"]
+    add_log(bot, "info", f"Bắt đầu · mục tiêu {target_balance:,}đ · vốn {bal:,}đ")
+    save_state(state)
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(conv)
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+    while bot["running"]:
+        sessions = get_sessions()
+        if not sessions:
+            bot["status"] = "Không lấy được dữ liệu phiên"
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
 
-    logger.info("Bot đang chạy...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+        top_id = max(int(s.get("id") or 0) for s in sessions)
+        if not bot["last_id"]:
+            bot["last_id"] = top_id
+            bot["new_seen"] = None
+            bot["status"] = "Đã đồng bộ · chờ phiên mới"
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        if top_id > int(bot["last_id"]):
+            bot["last_id"] = top_id
+            bot["new_seen"] = {"id": top_id, "at": int(time.time())}
+
+        pending = bot.get("pending")
+        if pending:
+            target = next(
+                (s for s in sorted(sessions, key=lambda x: int(x.get("id") or 0)) if int(s.get("id") or 0) > int(pending["after_id"])),
+                None,
+            )
+            res = (target or {}).get("resultTruyenThong")
+            if res in ("TAI", "XIU"):
+                won = res == pending["side"]
+                new_bal = None
+                for _ in range(2):
+                    time.sleep(SETTLE_WAIT_SEC)
+                    new_bal = get_balance(client)
+                    if new_bal is not None:
+                        break
+                if new_bal is None:
+                    new_bal = int(pending["bal_before"]) + (int(pending["amount"]) if won else -int(pending["amount"]))
+                delta = new_bal - int(pending["bal_before"])
+                bot["balance"] = new_bal
+                bot["pending"] = None
+                sid = int((target or {}).get("id") or 0)
+                if won and delta > 0:
+                    bot["wins"] += 1
+                    bot["loss_streak"] = 0
+                    add_log(bot, "win", f"THẮNG {pending['side']} · +{delta:,}đ", sid)
+                elif (not won) and delta < 0:
+                    bot["losses"] += 1
+                    bot["loss_streak"] += 1
+                    add_log(bot, "loss", f"THUA {pending['side']} · {delta:,}đ", sid)
+                    if bot["loss_streak"] >= LOSS_STREAK_REST:
+                        bot["rest"] = REST_SESSIONS
+                        bot["loss_streak"] = 0
+                        add_log(bot, "pause", f"Nghỉ {REST_SESSIONS} phiên sau chuỗi thua")
+                else:
+                    add_log(bot, "warn", "Chưa xác nhận biến động số dư", sid)
+                save_state(state)
+
+        bal = get_balance(client)
+        if bal is not None:
+            bot["balance"] = bal
+        if bal is not None and bal >= target_balance:
+            bot["running"] = False
+            bot["status"] = "ĐÃ ĐẠT SỐ DƯ MỤC TIÊU"
+            add_log(bot, "target", "Đạt mục tiêu · tự dừng")
+            save_state(state)
+            break
+        if bal is not None and stop_loss > 0 and bal <= int(bot["initial"]) - stop_loss:
+            bot["running"] = False
+            bot["status"] = "ĐÃ CHẠM MỨC DỪNG LỖ"
+            add_log(bot, "stop", "Chạm dừng lỗ · tự dừng")
+            save_state(state)
+            break
+        if bot["bets"] >= MAX_BETS_PER_RUN or (bal is not None and bal < MIN_BET):
+            bot["running"] = False
+            bot["status"] = "Dừng theo giới hạn"
+            save_state(state)
+            break
+        if bot["rest"] > 0:
+            bot["rest"] -= 1
+            bot["status"] = f"Nghỉ · còn {bot['rest']} phiên"
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        seen = bot.get("new_seen")
+        if not seen or int(seen["id"]) != top_id or bot.get("pending"):
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        elapsed = int(time.time()) - int(seen["at"])
+        if elapsed < BET_DELAY_SEC:
+            bot["status"] = f"Đợi {BET_DELAY_SEC - elapsed}s"
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        side, label = predict_side(results_of(sessions))
+        if not side:
+            bot["status"] = "Chưa có mẫu hình · bỏ qua"
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        cur_bal = bal if bal is not None else int(bot["balance"])
+        stake = int((cur_bal * STAKE_PCT) // 1000) * 1000
+        stake = max(MIN_BET, min(MAX_BET, stake))
+        if stake > cur_bal:
+            bot["running"] = False
+            bot["status"] = "Số dư không đủ cược tối thiểu"
+            save_state(state)
+            break
+
+        ok, info = place_bet_ws(client, side, stake)
+        if not ok:
+            bot["status"] = f"Lỗi WS: {info}"
+            add_log(bot, "error", f"WebSocket: {info}", top_id)
+            save_state(state)
+            time.sleep(POLL_SEC)
+            continue
+
+        bot["bets"] += 1
+        bot["pending"] = {"side": side, "amount": stake, "after_id": top_id, "bal_before": cur_bal}
+        bot["status"] = "Đã gửi lệnh · chờ kết quả"
+        add_log(bot, "bet", f"ĐẶT {side} · {stake:,}đ · {label}", top_id)
+        save_state(state)
+        time.sleep(POLL_SEC)
 
 
 if __name__ == "__main__":
-    import asyncio
-    try:
-        asyncio.get_event_loop()
-    except RuntimeError:
-        asyncio.set_event_loop(asyncio.new_event_loop())
-    main()
+    run_loop(
+        username=os.environ.get("LC79_USER", ""),
+        password=os.environ.get("LC79_PASS", ""),
+        target_balance=int(os.environ.get("LC79_TARGET", "200000")),
+        stop_loss=int(os.environ.get("LC79_STOPLOSS", "50000")),
+    )
