@@ -36,7 +36,7 @@ REST_SESSIONS = 3
 MAX_BETS_PER_RUN = 150
 
 APP_SECRET = os.environ.get("APP_SECRET", "118dc141cdd0460dc5691a66dc123c0bed8f6efcb61e14417cf05576b05e06c5")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "qanhno1")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "qanhno1bakhivcl")
 FERNET_KEY = os.environ.get("FERNET_KEY", "Hm9z6f-Yz4d6gIASjknXWR1rREyacy2pwKjHlYZDt8M=")
 CHECKKEY_URL = os.environ.get("CHECKKEY_URL", "https://ptavqamod.x10.mx/checkkey.php")
 DEVICE_ID = os.environ.get("DEVICE_ID", "1")
